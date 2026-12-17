@@ -107,17 +107,42 @@
             </StackPanel>
 
             <!-- Result of the last switch, or a problem with the current state -->
-            <InfoBar x:Name="ResultBar" IsOpen="False" IsClosable="True" Closed="OnResultClosed">
+            <!-- Collapsed while closed, so it does not add an empty slot (and double spacing). -->
+            <InfoBar x:Name="ResultBar" IsOpen="False" IsClosable="True" Closed="OnResultClosed"
+                     Visibility="{x:Bind ResultBar.IsOpen, Mode=OneWay}">
                 <InfoBar.Content>
-                    <StackPanel x:Name="RecoveryPanel" Spacing="6" Margin="0,0,0,12" Visibility="Collapsed">
-                        <TextBlock Text="Run in a terminal opened as administrator:"
-                                   Style="{StaticResource CaptionTextBlockStyle}" />
-                        <TextBlock x:Name="RecoveryText" FontFamily="Consolas" FontSize="12"
-                                   IsTextSelectionEnabled="True" TextWrapping="Wrap" />
-                        <Button Content="Copy commands" Click="OnCopyRecovery" />
+                    <!-- The message is shown here, not in InfoBar.Message: that one wraps on whole
+                         words only, so one long token (a device ID) widened every line and the text
+                         was cut off at the right edge. -->
+                    <StackPanel Spacing="10" Margin="0,0,0,12">
+                        <TextBlock x:Name="ResultText" TextWrapping="Wrap" />
+                        <Button x:Name="RestartButton" Click="OnRestartClick" Visibility="Collapsed"
+                                Style="{StaticResource AccentButtonStyle}" />
+                        <StackPanel x:Name="RecoveryPanel" Spacing="6" Visibility="Collapsed">
+                            <TextBlock Text="Run in a terminal opened as administrator:"
+                                       Style="{StaticResource CaptionTextBlockStyle}" />
+                            <TextBlock x:Name="RecoveryText" FontFamily="Consolas" FontSize="12"
+                                       IsTextSelectionEnabled="True" TextWrapping="Wrap" />
+                            <Button Content="Copy commands" Click="OnCopyRecovery" />
+                        </StackPanel>
                     </StackPanel>
                 </InfoBar.Content>
             </InfoBar>
+
+            <!-- Setup section: read-only, refreshed every few seconds and when the window is activated -->
+            <Border CornerRadius="6" Padding="14,10"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                <StackPanel Spacing="8">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <FontIcon Glyph="&#xE7F4;" FontSize="14"
+                                  Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        <TextBlock Text="Setup" Style="{StaticResource CaptionTextBlockStyle}"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    </StackPanel>
+                    <StackPanel x:Name="SetupList" Spacing="8" />
+                </StackPanel>
+            </Border>
         </StackPanel>
     </Grid>
 </Window>

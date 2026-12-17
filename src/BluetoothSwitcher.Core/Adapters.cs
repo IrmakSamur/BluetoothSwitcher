@@ -70,6 +70,12 @@ public enum BluetoothCondition
     /// Windows has been restarted, whatever else the adapters report.
     /// </summary>
     RestartPending,
+
+    /// <summary>
+    /// One adapter is disabled and the other is enabled but did not start (for example
+    /// problem code 10 after a cold boot). Bluetooth is off; restarting that adapter fixes it.
+    /// </summary>
+    AdapterFailedToStart,
 }
 
 /// <summary>The state of both adapters at one moment, read from Windows.</summary>
@@ -118,6 +124,11 @@ public sealed class BluetoothSnapshot
         : External is { IsStarted: true } && Internal is not { IsStarted: true } ? AdapterRole.External
         : null;
 
+    /// <summary>The enabled adapter that did not start, when the condition is <see cref="BluetoothCondition.AdapterFailedToStart"/>.</summary>
+    public AdapterState? FailedAdapter =>
+        Condition != BluetoothCondition.AdapterFailedToStart ? null
+        : Internal!.IsDisabled ? External : Internal;
+
     /// <summary>The adapter flagged as needing a restart, if any.</summary>
     public AdapterState? RestartPendingAdapter =>
         Internal is { NeedsRestart: true } ? Internal : External is { NeedsRestart: true } ? External : null;
@@ -134,7 +145,9 @@ public sealed class BluetoothSnapshot
             return BluetoothCondition.BothEnabled;
 
         var enabled = Internal.IsDisabled ? External : Internal;
-        return enabled.IsStarted && EnumeratorStarted ? BluetoothCondition.Clean : BluetoothCondition.Unclear;
+        if (!enabled.IsStarted)
+            return BluetoothCondition.AdapterFailedToStart;
+        return EnumeratorStarted ? BluetoothCondition.Clean : BluetoothCondition.Unclear;
     }
 
     public string Describe()

@@ -1,6 +1,7 @@
 <#
 .SYNOPSIS
-    EXPERIMENTAL switch script using a two-phase stop. Not the installed engine.
+    The switching engine the app ships (installed as Switch-Adapter.ps1): switches the
+    active Bluetooth adapter with a two-phase stop, or restarts one that failed to start.
 
 .DESCRIPTION
     DRY RUN BY DEFAULT. Without -Execute it only reads state and prints its plan.
@@ -35,12 +36,21 @@
       4  Another switch is already running.
       5  Refused: an adapter is flagged as needing a restart. Nothing was changed.
       6  Blocked: Windows refused to stop the active adapter. Nothing was changed.
+
+    -Action Restart -Target <X>: restart adapter X, which is enabled but failed to start
+    (seen after cold boots on 2026-12-13 and 2026-12-17: problem code 10). Runs
+    "pnputil /restart-device" on it and waits for it to start. Refuses unless X is enabled
+    and not running, the other adapter is disabled, and no restart flag is set.
+      0  X is running (or was already).   1  Refused, nothing changed.   2  X still did not start.
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
     [ValidateSet('Upstairs', 'Downstairs', 'Toggle')]
     [string]$Target,
+
+    [ValidateSet('Switch', 'Restart')]
+    [string]$Action = 'Switch',
 
     [switch]$Execute,
 
@@ -67,6 +77,11 @@ $LocationForRole = @{ Internal = 'Upstairs'; External = 'Downstairs' }
 
 $MutexName = 'Global\BluetoothSwitcher.Switch'
 $PollMs    = 250
+
+# A refused stop is retried: on 2026-11-16 the Windows Device Association Service refused
+# once and released the adapter two minutes later. Each refused attempt writes nothing.
+$VetoRetries      = 3
+$VetoRetryDelayMs = 1000
 
 $script:ExitCode  = 1
 $script:Changed   = $false   # a device has actually been stopped or a state-changing command issued
@@ -323,7 +338,7 @@ function Get-PnputilPath {
 }
 
 function Invoke-Pnputil {
-    param([ValidateSet('disable', 'enable')][string]$Verb, [string]$InstanceId)
+    param([ValidateSet('disable', 'enable', 'restart')][string]$Verb, [string]$InstanceId)
     $switchName = "/$Verb-device"
     $display = "pnputil.exe $switchName `"$InstanceId`""
     if (-not $Execute) { Log 'DRY' "Would run: $display"; return 0 }
@@ -339,15 +354,60 @@ function Invoke-Pnputil {
 }
 
 # Two-phase stop. Returns 'Disabled', 'Vetoed' (nothing was changed) or 'Failed'.
+# Read-only: which programs Windows says refused the removal (Kernel-PnP event 225),
+# as "name.exe (pid N)", plus the services when the program is svchost.exe.
+# Only called after a refused stop, when nothing has been changed.
+function Get-VetoBlockers {
+    param([string]$InstanceId, [datetime]$Since)
+    $found = @()
+    try {
+        # The event can be written a moment after the request returns.
+        for ($i = 0; $i -lt 4 -and $found.Count -eq 0; $i++) {
+            if ($i -gt 0) { Start-Sleep -Milliseconds 250 }
+            $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-PnP'; Id = 225; StartTime = $Since.AddSeconds(-1) } -ErrorAction SilentlyContinue)
+            foreach ($e in $events) {
+                $data = @{}
+                ([xml]$e.ToXml()).Event.EventData.Data | ForEach-Object { $data[$_.Name] = $_.'#text' }
+                if ("$($data['DeviceInstance'])" -ne $InstanceId -and "$($data['DeviceInstance'])".ToLowerInvariant() -ne $InstanceId.ToLowerInvariant()) { continue }
+                $name = "$($data['ProcessName'])" -replace '.*\\', ''
+                $text = "$name (pid $($data['ProcessId']))"
+                if ($name -eq 'svchost.exe') {
+                    # tasklist instead of a WMI query: no WMI calls in this script.
+                    $row = & "$env:SystemRoot\System32\tasklist.exe" /svc /fi "PID eq $($data['ProcessId'])" /fo csv /nh 2>$null | Select-Object -First 1
+                    if ($row -match '^"[^"]*","[^"]*","([^"]*)"') { $text += " services: $($Matches[1])" }
+                }
+                if ($found -notcontains $text) { $found += $text }
+            }
+        }
+    } catch {
+        Log 'WARN' "  could not read the blocking program from the event log: $($_.Exception.Message)"
+    }
+    return $found
+}
+
 function Stop-AdapterSafely {
     param($Adapter, [string]$Label)
 
-    # Phase 1: non-persistent stop. A refusal here leaves nothing behind.
-    Log 'INFO' "  asking Windows to stop $($Adapter.Name) (non-persistent)."
-    $r = Invoke-CmQueryRemove $Adapter.InstanceId
-    Log 'INFO' ("  stop request returned 0x{0:X}" -f $r.Code)
+    # Phase 1: non-persistent stop. A refusal here leaves nothing behind, so it is
+    # retried a few times before giving up.
+    $attempts = 1 + $VetoRetries
+    for ($attempt = 1; $attempt -le $attempts; $attempt++) {
+        Log 'INFO' "  asking Windows to stop $($Adapter.Name) (non-persistent, attempt $attempt of $attempts)."
+        $began = Get-Date
+        $r = Invoke-CmQueryRemove $Adapter.InstanceId
+        Log 'INFO' ("  stop request returned 0x{0:X} after {1:n1}s" -f $r.Code, ((Get-Date) - $began).TotalSeconds)
+        if ($r.Code -ne $CR_REMOVE_VETOED) { break }
+
+        $vetoName = $r.VetoName -replace '[^\x20-\x7E]', ''
+        Log 'WARN' "  refused: in use by '$vetoName' (veto type $($r.VetoType))."
+        foreach ($b in @(Get-VetoBlockers $Adapter.InstanceId $began)) { Log 'WARN' "  BLOCKER: $b" }
+        if ($attempt -lt $attempts) {
+            Log 'INFO' "  waiting $($VetoRetryDelayMs)ms before trying again."
+            Start-Sleep -Milliseconds $VetoRetryDelayMs
+        }
+    }
     if ($r.Code -eq $CR_REMOVE_VETOED) {
-        Log 'ERROR' "Windows refused to stop $($Adapter.Name): it is in use by '$($r.VetoName)' (veto type $($r.VetoType)). Nothing was written."
+        Log 'ERROR' "Windows refused to stop $($Adapter.Name) $attempts times. Nothing was written."
         return 'Vetoed'
     }
     if ($r.Code -ne 0) {
@@ -436,7 +496,7 @@ $hasLock = $false
 
 try {
     $mode = if ($Execute) { 'EXECUTE' } else { 'DRY RUN (no changes will be made)' }
-    Log 'INFO' "BluetoothSwitcher switch (EXPERIMENTAL two-phase stop). Mode: $mode. Requested target: $Target."
+    Log 'INFO' "BluetoothSwitcher engine ($Action, two-phase stop). Mode: $mode. Requested target: $Target."
     Log 'INFO' "Timeouts: stop=${StopTimeoutSec}s start=${StartTimeoutSec}s settle=${SettleSec}s. Log: $LogPath"
 
     try {
@@ -470,6 +530,48 @@ try {
 
     if ($si.NeedsRestart -or $se.NeedsRestart) {
         Fail 5 'An adapter is flagged as needing a restart. Restart Windows before switching. Nothing was changed.'
+    }
+
+    # --- restart an adapter that is enabled but failed to start
+    if ($Action -eq 'Restart') {
+        # Every exit from this branch is final: nothing to roll back, so mark it completed
+        # and leave through the catch block (not 'return') so the exit code is kept.
+        function Finish-Restart {
+            param([int]$Code, [string]$Level, [string]$Message)
+            Log $Level $Message
+            $script:ExitCode = $Code
+            $script:Completed = $true
+            throw [System.OperationCanceledException]::new($Message)
+        }
+        if ($Target -eq 'Toggle') { Finish-Restart 1 'ERROR' 'Restart needs -Target Upstairs or Downstairs. Nothing was changed.' }
+        $isInternal = $RoleForLocation[$Target] -eq 'Internal'
+        $adapter = if ($isInternal) { $internal } else { $external }
+        $other   = if ($isInternal) { $external } else { $internal }
+        $sa = if ($isInternal) { $si } else { $se }
+        $so = if ($isInternal) { $se } else { $si }
+
+        if ($sa.IsActive)       { Finish-Restart 0 'INFO' "$Target is already running. Nothing to do." }
+        if (-not $sa.Readable)  { Finish-Restart 1 'ERROR' "The state of $Target could not be read. Nothing was changed." }
+        if ($sa.IsDisabled)     { Finish-Restart 1 'ERROR' "$Target is disabled, not failed; switch to it instead. Nothing was changed." }
+        if (-not $so.IsDisabled){ Finish-Restart 1 'ERROR' "The other adapter is not disabled ($($so.Text)). Refusing to restart. Nothing was changed." }
+
+        Log 'INFO' "Plan: restart $($adapter.Name), which is enabled but not running ($($sa.Text))."
+        if (-not $Execute) {
+            Log 'DRY' "Would run: pnputil.exe /restart-device `"$($adapter.InstanceId)`" and wait up to ${StartTimeoutSec}s for it to start."
+            Finish-Restart 0 'DRY' 'Dry run complete. Nothing was changed.'
+        }
+
+        $script:Phase = 'restart a failed adapter'
+        $code = Invoke-Pnputil 'restart' $adapter.InstanceId
+        if ($code -ne 0) { Log 'WARN' "  restart returned exit code $code; checking the adapter anyway." }
+        if (-not (Wait-ForState $adapter.InstanceId 'Active' $StartTimeoutSec 'adapter')) {
+            Finish-Restart 2 'ERROR' "$($adapter.Name) still did not start."
+        }
+        $sa = Get-State $adapter.InstanceId
+        $so = Get-State $other.InstanceId
+        if ($sa.NeedsRestart -or $so.NeedsRestart) { Finish-Restart 2 'ERROR' 'An adapter is flagged as needing a restart after the restart.' }
+        if (-not $so.IsDisabled) { Finish-Restart 2 'ERROR' "The other adapter is no longer disabled ($($so.Text))." }
+        Finish-Restart 0 'INFO' "SUCCESS: $Target ($($adapter.Name)) is running again. No restart flags."
     }
 
     if     ($si.IsActive -and $se.IsDisabled) { $script:Source = $internal; $script:Dest = $external }

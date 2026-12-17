@@ -70,5 +70,19 @@ switch ($verb) {
         }
         'Device enabled successfully.'; exit 0
     }
+    '/restart-device' {
+        $id = "$($args[1])"
+        $sim.Commands += "restart $id"
+        foreach ($other in @($sim.Status.Keys)) {
+            if ($other -ne $id -and $sim.Status[$other] -ne 'Disabled') {
+                $sim.Violations += "restart $id while $other is $($sim.Status[$other])"
+            }
+        }
+        if (-not ($sim.NeverStarts -contains $id)) {
+            $apply = { $sim.Status[$id] = 'Started'; $sim.Enum = $true }.GetNewClosure()
+            $sim.Pending += @{ Id = $id; Kind = 'start'; Reads = $sim.StartDelayReads; Apply = $apply }
+        }
+        'Device restarted successfully.'; exit 0
+    }
     default { "unknown verb $verb"; exit 87 }
 }

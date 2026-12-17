@@ -40,6 +40,11 @@ static string FakeEngine(string mode, string workDir)
 // Run:  dotnet run --project tests\BluetoothSwitcher.Core.Tests -c Release -- --live-state
 if (args.Contains("--live-state"))
 {
+    foreach (var d in DisplayReader.ReadActive())
+        Console.WriteLine($"display:         {d.Name} [{d.GdiName}]{(d.IsPrimary ? " (primary)" : "")}: {d.Resolution}, {d.Refresh} ({d.RefreshHz:0.###}), {d.HdrText}, {d.BitDepthText}");
+    Console.WriteLine($"sound output:    {SetupInfo.DefaultSoundOutput() ?? "(unknown)"}");
+    Console.WriteLine($"game mode:       {SetupInfo.GameModeEnabled()?.ToString() ?? "(unknown)"}");
+    Console.WriteLine($"auto hdr:        {SetupInfo.AutoHdrEnabled()?.ToString() ?? "(unknown)"}");
     var live = await new PnpUtilStateReader().ReadAsync();
     Console.WriteLine($"condition:       {live.Condition}");
     Console.WriteLine($"active:          {live.Active?.ToString() ?? "(none)"}");
@@ -48,6 +53,17 @@ if (args.Contains("--live-state"))
     Console.WriteLine($"description:     {live.Describe()}");
     if (live.Condition == BluetoothCondition.RestartPending)
         Console.WriteLine($"message:         {SwitchOrchestrator.DescribeRestartPending(live)}");
+    if (live.Running is { } running && live.Get(running) is { } adapter)
+    {
+        var objects = DevNode.SubtreeObjectNames(adapter.InstanceId);
+        var holders = HandleHolderScanner.Find(objects);
+        Console.WriteLine($"device objects:  {objects.Count} under {adapter.Name}");
+        Console.WriteLine($"holders:         {(holders.Count == 0 ? "(none visible)" : string.Join(", ", holders.Select(h => h.ProcessName).Distinct()))}");
+        foreach (var dev in DevNode.PairedDevices(adapter.InstanceId))
+            Console.WriteLine($"paired device:   {dev.Name}, connected: {dev.Connected}");
+        var known = string.Join(", ", await new HandleBlockerProbe().FindKnownBlockersAsync(live));
+        Console.WriteLine($"known blockers:  {(known.Length > 0 ? known : "(none)")}");
+    }
     return 0;
 }
 
@@ -158,7 +174,9 @@ await Test("parser", () =>
     Check("started without enumerator: not active", s.Active, null);
 
     s = Snap((Int, "Problem"), (Ext, "Disabled"));
-    Check("problem: condition", s.Condition, BluetoothCondition.Unclear);
+    Check("problem: condition", s.Condition, BluetoothCondition.AdapterFailedToStart);
+    Check("problem: names the adapter that did not start", s.FailedAdapter?.Role, AdapterRole.Internal);
+    Check("problem: no active adapter", s.Active, null);
 
     s = Snap((Brb, "Started"), (Ext, "Started"));
     Check("internal missing: condition", s.Condition, BluetoothCondition.AdapterMissing);
@@ -230,7 +248,7 @@ await Test("runner helpers", () =>
 static (SwitchOrchestrator Orchestrator, SimulatedHardware Hardware) Rig(SimulationMode mode)
 {
     var hw = new SimulatedHardware { Mode = mode, Speed = 0 };
-    var orchestrator = new SwitchOrchestrator(hw, hw)
+    var orchestrator = new SwitchOrchestrator(hw, hw, hw)
     {
         VerifyWindow = TimeSpan.FromMilliseconds(60),
         VerifyInterval = TimeSpan.FromMilliseconds(10),
@@ -361,14 +379,119 @@ await Test("restart pending", async () =>
     r = await o.SwitchAsync(AdapterRole.Internal, null);
     Check("cleanly blocked: kind", r.Kind, SwitchResultKind.StillOnOriginal);
     Check("cleanly blocked: title", r.Title, "Switch blocked, still on Downstairs");
-    Check("cleanly blocked: names the blocker", r.Detail.Contains("steam.exe"), true);
+    Check("cleanly blocked: names Steam in plain words", r.Detail.Contains("Exit Steam"), true);
+    Check("cleanly blocked: no raw device ID in the message", r.Detail.Contains(@"\VID_"), false);
     Check("cleanly blocked: says no restart is needed", r.Detail.Contains("no restart is needed"), true);
     Check("cleanly blocked: state stays clean", (await hw.ReadAsync()).Condition, BluetoothCondition.Clean);
     r = await o.SwitchAsync(AdapterRole.Internal, null);
     Check("cleanly blocked: a second attempt is allowed", hw.RunCount, 2);
 
+    // Blocked by the Windows pairing service after the engine retried (2026-11-16 21:47).
+    (o, hw) = Rig(SimulationMode.BlockedByWindows);
+    r = await o.SwitchAsync(AdapterRole.Internal, null);
+    Check("windows busy: kind", r.Kind, SwitchResultKind.StillOnOriginal);
+    Check("windows busy: title", r.Title, "Switch blocked, still on Downstairs");
+    Check("windows busy: names the service in plain words", r.Detail.Contains("Device Association Service"), true);
+    Check("windows busy: says how often it was tried", r.Detail.Contains("tried 4 times"), true);
+    Check("windows busy: suggests trying again", r.Detail.Contains("try again"), true);
+    Check("windows busy: does not blame Steam", r.Detail.Contains("Steam"), false);
+
+    // Steam holding the controller: found before the switch, the engine is never started,
+    // so there is no UAC prompt and no refused attempt.
+    (o, hw) = Rig(SimulationMode.SteamHoldsController);
+    r = await o.SwitchAsync(AdapterRole.Internal, null);
+    Check("steam pre-check: kind", r.Kind, SwitchResultKind.BlockedByProgram);
+    Check("steam pre-check: title", r.Title, "Exit Steam first");
+    Check("steam pre-check: engine not started", hw.RunCount, 0);
+    Check("steam pre-check: says how to fix it", r.Detail.Contains("Exit Steam completely"), true);
+    Check("steam pre-check: not success", r.IsSuccess, false);
+    Check("steam pre-check: state unchanged", (await hw.ReadAsync()).Active, AdapterRole.External);
+
+    // Steam is irrelevant when the target is already active: no message about it.
+    r = await o.SwitchAsync(AdapterRole.External, null);
+    Check("steam pre-check: already active wins", r.Kind, SwitchResultKind.AlreadyActive);
+
+    // The dongle is switched on but did not start after a cold boot (2026-12-13, 2026-12-17).
+    (o, hw) = Rig(SimulationMode.FailedToStart);
+    var failedState = await hw.ReadAsync();
+    Check("failed to start: condition", failedState.Condition, BluetoothCondition.AdapterFailedToStart);
+    Check("failed to start: the dongle is named", failedState.FailedAdapter?.Role, AdapterRole.External);
+    r = await o.SwitchAsync(AdapterRole.Internal, null);
+    Check("failed to start: switching away is refused", r.Kind, SwitchResultKind.Refused);
+    Check("failed to start: says which adapter", r.Title, "Downstairs didn't start");
+    Check("failed to start: engine not run for the refusal", hw.RunCount, 0);
+    r = await o.SwitchAsync(AdapterRole.External, null);
+    Check("failed to start: clicking that adapter restarts it", r.Kind, SwitchResultKind.Restarted);
+    Check("failed to start: restart title", r.Title, "Downstairs is running again");
+    Check("failed to start: really running afterwards", (await hw.ReadAsync()).Active, AdapterRole.External);
+    Check("failed to start: counts as success", r.IsSuccess, true);
+    r = await o.RestartAsync(AdapterRole.External, null);
+    Check("restart when already running: nothing done", r.Kind, SwitchResultKind.AlreadyActive);
+    Check("restart when already running: engine not run again", hw.RunCount, 1);
+
+    (o, hw) = Rig(SimulationMode.FailedToStart);
+    hw.RestartFixes = false;
+    r = await o.RestartAsync(AdapterRole.External, null);
+    Check("restart does not help: kind", r.Kind, SwitchResultKind.Inconsistent);
+    Check("restart does not help: title", r.Title, "Downstairs still didn't start");
+    Check("restart does not help: advises replugging the dongle", r.Detail.Contains("Unplug the dongle"), true);
+    Check("restart does not help: not success", r.IsSuccess, false);
+
+    (o, hw) = Rig(SimulationMode.Normal);
+    r = await o.RestartAsync(AdapterRole.Internal, null);
+    Check("restart of a disabled adapter: refused", r.Kind, SwitchResultKind.Refused);
+    Check("restart of a disabled adapter: engine not run", hw.RunCount, 0);
+
+    Check("restart command line", ElevatedScriptRunner.BuildArguments("s.ps1", AdapterRole.External, "l.log", EngineAction.Restart)
+        .EndsWith("-Target Downstairs -Execute -LogPath \"l.log\" -Action Restart"), true);
+
+    // A failing pre-check must not stop a switch: the engine still fails cleanly if blocked.
+    hw = new SimulatedHardware { Speed = 0 };
+    r = await new SwitchOrchestrator(hw, hw, new ThrowingProbe())
+        { VerifyWindow = TimeSpan.FromMilliseconds(60), VerifyInterval = TimeSpan.FromMilliseconds(10) }
+        .SwitchAsync(AdapterRole.Internal, null);
+    Check("pre-check throws: switch still runs", r.Kind, SwitchResultKind.Switched);
+
     // The live reader must be able to ask Windows; an unknown device gives "unknown".
     Check("unknown device: restart flag is unknown, not false", DevNode.NeedsRestart(@"USB\VID_FFFF&PID_FFFF\NOPE"), null);
+});
+
+// ---------------------------------------------------------------- display information (read-only)
+
+await Test("displays", () =>
+{
+    Check("refresh: whole number", DisplayState.FormatHz(144), "144 Hz");
+    Check("refresh: 164.991 shows as 165", DisplayState.FormatHz(164.991), "165 Hz");
+    Check("refresh: 59.94 keeps its decimals", DisplayState.FormatHz(59.94), "59.94 Hz");
+    Check("refresh: 119.88 keeps its decimals", DisplayState.FormatHz(119.88), "119.88 Hz");
+    Check("refresh: unknown", DisplayState.FormatHz(0), "? Hz");
+    var d = new DisplayState("TV", @"\\.\DISPLAY1", 3840, 2160, 120, HdrState.On, true);
+    Check("resolution text", d.Resolution, "3840 × 2160");
+    Check("hdr on text", d.HdrText, "HDR on");
+    Check("hdr off text", (d with { Hdr = HdrState.Off }).HdrText, "HDR off");
+    Check("hdr unsupported text", (d with { Hdr = HdrState.NotSupported }).HdrText, "No HDR");
+
+    Check("bit depth text", (d with { BitsPerColor = 10 }).BitDepthText, "10-bit");
+    Check("bit depth unknown", d.BitDepthText, string.Empty);
+
+    Check("auto hdr: on", SetupInfo.ParseAutoHdr("AutoHDREnable=1;SwapEffectUpgradeEnable=1;"), true);
+    Check("auto hdr: off", SetupInfo.ParseAutoHdr("SwapEffectUpgradeEnable=1;AutoHDREnable=0;"), false);
+    Check("auto hdr: not set", SetupInfo.ParseAutoHdr("SwapEffectUpgradeEnable=1;"), false);
+    Check("auto hdr: empty", SetupInfo.ParseAutoHdr(null), false);
+    Check("game mode: missing value means on", SetupInfo.ParseGameMode(null), true);
+    Check("game mode: 0 means off", SetupInfo.ParseGameMode(0), false);
+    Check("game mode: 1 means on", SetupInfo.ParseGameMode(1), true);
+
+    // The live read must work on this machine without throwing; it changes nothing.
+    Check("live: sound output is read", SetupInfo.DefaultSoundOutput() is { Length: > 0 }, true);
+    Check("live: game mode is read", SetupInfo.GameModeEnabled() is not null, true);
+    Check("live: auto hdr is read", SetupInfo.AutoHdrEnabled() is not null, true);
+    var live = DisplayReader.ReadActive();
+    Check("live: at least one active display", live.Count > 0, true);
+    Check("live: resolution is read", live.All(x => x.Width > 0 && x.Height > 0), true);
+    Check("live: refresh rate is read", live.All(x => x.RefreshHz > 0), true);
+    Check("live: exactly one primary display", live.Count(x => x.IsPrimary), 1);
+    return Task.CompletedTask;
 });
 
 // ---------------------------------------------------------------- progress from adapter state
@@ -608,6 +731,12 @@ sealed class Recorder<T>(List<T> items, Action<T>? also = null) : IProgress<T>
         items.Add(value);
         also?.Invoke(value);
     }
+}
+
+sealed class ThrowingProbe : IBlockerProbe
+{
+    public Task<IReadOnlyList<string>> FindKnownBlockersAsync(BluetoothSnapshot snapshot, CancellationToken cancellationToken = default) =>
+        throw new InvalidOperationException("simulated probe failure");
 }
 
 sealed class ThrowingReader : IDeviceStateReader

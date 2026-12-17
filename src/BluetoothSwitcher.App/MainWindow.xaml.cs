@@ -24,6 +24,7 @@ public sealed partial class MainWindow : Window
     private bool _autoStarted;
     private bool _resultPinned;   // a switch result is showing; a refresh must not replace it
     private string _recoveryCommands = string.Empty;
+    private AdapterRole? _restartRole;   // adapter offered for restart in the current message
 
     public MainWindow(AppOptions options)
     {
@@ -35,15 +36,18 @@ public sealed partial class MainWindow : Window
             // Simulated adapters: no real device is read or changed.
             var simulated = new SimulatedHardware { Mode = options.DemoMode };
             _reader = simulated;
-            _orchestrator = new SwitchOrchestrator(simulated, simulated);
+            _orchestrator = new SwitchOrchestrator(simulated, simulated, simulated);
             DemoBadge.Visibility = Visibility.Visible;
         }
         else
         {
             _reader = new PnpUtilStateReader();
             var policy = Engine.Policy(allowUnprotected: options.Dev);
+            // HandleBlockerProbe: before asking for elevation, check whether Steam is holding a
+            // controller on the active adapter. If so, the switch is not attempted at all.
             _orchestrator = new SwitchOrchestrator(_reader,
-                new ElevatedScriptRunner(Engine.ScriptPath, ElevatedScriptRunner.DefaultLogDirectory) { Policy = policy });
+                new ElevatedScriptRunner(Engine.ScriptPath, ElevatedScriptRunner.DefaultLogDirectory) { Policy = policy },
+                new HandleBlockerProbe());
 
             // The same check runs again right before every switch; this one only
             // tells the user up front.
@@ -68,6 +72,10 @@ public sealed partial class MainWindow : Window
         Root.Loaded += async (_, _) =>
         {
             FitHeightToContent();
+            RefreshSetup();
+            _setupTimer.Interval = TimeSpan.FromSeconds(3);
+            _setupTimer.Tick += (_, _) => RefreshSetup();
+            _setupTimer.Start();
             await RefreshAsync();
             if (_options.DemoAutoTarget is { } target && !_autoStarted)
             {
@@ -78,8 +86,112 @@ public sealed partial class MainWindow : Window
         Activated += async (_, args) =>
         {
             if (args.WindowActivationState != WindowActivationState.Deactivated)
+            {
+                RefreshSetup();
                 await RefreshAsync();
+            }
         };
+    }
+
+    // ------------------------------------------------------------ setup section (read-only)
+
+    private readonly DispatcherTimer _setupTimer = new();
+    private BluetoothSnapshot? _lastSnapshot;
+    private string _setupShown = string.Empty;
+
+    /// <summary>Fills the Setup section: displays, sound output, Game Mode, Auto HDR and the controller.</summary>
+    private void RefreshSetup()
+    {
+        IReadOnlyList<DisplayState> displays;
+        string? thisScreen;
+        try
+        {
+            displays = DisplayReader.ReadActive();
+            thisScreen = DisplayReader.MonitorOfWindow(WinRT.Interop.WindowNative.GetWindowHandle(this));
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or ExternalException)
+        {
+            displays = [];
+            thisScreen = null;
+        }
+
+        // Sound, Game Mode, Auto HDR and the controller: each read-only and allowed to fail on its own.
+        string? sound = null; bool? gameMode = null, autoHdr = null;
+        IReadOnlyList<BluetoothPeripheral> peripherals = [];
+        try { sound = SetupInfo.DefaultSoundOutput(); } catch (Exception ex) when (ex is ExternalException or InvalidCastException) { }
+        gameMode = SetupInfo.GameModeEnabled();
+        autoHdr = SetupInfo.AutoHdrEnabled();
+        if (_lastSnapshot?.Running is { } running && _lastSnapshot.Get(running) is { } activeAdapter)
+            peripherals = DevNode.PairedDevices(activeAdapter.InstanceId);
+
+        // Rebuild only when something changed, so the window does not flicker every 3 s.
+        var key = string.Join("|", displays.Select(d => $"{d.GdiName}/{d.Name}/{d.Resolution}/{d.Refresh}/{d.Hdr}/{d.BitsPerColor}")) +
+                  "#" + thisScreen + "#" + sound + "#" + gameMode + "#" + autoHdr + "#" +
+                  string.Join("|", peripherals.Select(p => $"{p.Name}/{p.Connected}"));
+        if (key == _setupShown)
+            return;
+        _setupShown = key;
+
+        SetupList.Children.Clear();
+        if (displays.Count == 0)
+        {
+            SetupList.Children.Add(new TextBlock { Text = "No display information available.", Style = Caption() });
+            return;
+        }
+
+        var several = displays.Count > 1;
+        foreach (var d in displays)
+        {
+            var mark = several && string.Equals(d.GdiName, thisScreen, StringComparison.OrdinalIgnoreCase) ? "  ·  this screen" : string.Empty;
+            var row = new StackPanel { Spacing = 2 };
+            row.Children.Add(new TextBlock
+            {
+                Text = d.Name + mark,
+                Style = (Style)Application.Current.Resources["BodyStrongTextBlockStyle"],
+                TextWrapping = TextWrapping.Wrap,
+            });
+            row.Children.Add(new TextBlock
+            {
+                Text = string.Join("   ·   ", new[] { d.Resolution, d.Refresh, d.HdrText, d.BitDepthText }.Where(s => s.Length > 0)),
+                Foreground = ThemeBrush("TextFillColorSecondaryBrush"),
+                TextWrapping = TextWrapping.Wrap,
+            });
+            SetupList.Children.Add(row);
+        }
+
+        // Label / value rows for the rest of the setup.
+        static string OnOff(bool? value) => value switch { true => "On", false => "Off", null => "Unknown" };
+        var controller = peripherals.Count == 0
+            ? (_lastSnapshot?.Running is null ? "Bluetooth is off" : "No device paired with this adapter")
+            : string.Join(", ", peripherals.Select(p => $"{ShortDeviceName(p.Name)} · {(p.Connected ? "connected" : "not connected")}"));
+        var rows = new (string Label, string Value)[]
+        {
+            ("Sound", sound ?? "Unknown"),
+            ("Game Mode", OnOff(gameMode)),
+            ("Auto HDR", OnOff(autoHdr)),
+            ("Controller", controller),
+        };
+        var grid = new Grid { ColumnSpacing = 12, RowSpacing = 4, Margin = new Thickness(0, 4, 0, 0) };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        for (var i = 0; i < rows.Length; i++)
+        {
+            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            var label = new TextBlock { Text = rows[i].Label, Foreground = ThemeBrush("TextFillColorSecondaryBrush") };
+            var value = new TextBlock { Text = rows[i].Value, TextWrapping = TextWrapping.Wrap };
+            Grid.SetRow(label, i);
+            Grid.SetRow(value, i);
+            Grid.SetColumn(value, 1);
+            grid.Children.Add(label);
+            grid.Children.Add(value);
+        }
+        SetupList.Children.Add(grid);
+
+        static Style Caption() => (Style)Application.Current.Resources["CaptionTextBlockStyle"];
+
+        // "DualSense Edge Wireless Controller" becomes "DualSense Edge".
+        static string ShortDeviceName(string name) =>
+            name.EndsWith(" Wireless Controller", StringComparison.OrdinalIgnoreCase) ? name[..^" Wireless Controller".Length] : name;
     }
 
     // ------------------------------------------------------------ window chrome
@@ -173,6 +285,9 @@ public sealed partial class MainWindow : Window
 
     private void ShowSnapshot(BluetoothSnapshot snapshot)
     {
+        _lastSnapshot = snapshot;
+        RefreshSetup();   // the controller row depends on which adapter is active
+
         // In a restart-pending state an adapter is still running; show which one, but
         // never present the state as healthy.
         var active = snapshot.Condition == BluetoothCondition.RestartPending ? snapshot.Running : snapshot.Active;
@@ -182,6 +297,7 @@ public sealed partial class MainWindow : Window
             BluetoothCondition.Clean => ($"Current: {AdapterCatalog.Location(active!.Value)}", "", true),
             BluetoothCondition.BothDisabled => ("Bluetooth is off", "", false),
             BluetoothCondition.AdapterMissing => ("Adapter not found", "", false),
+            BluetoothCondition.AdapterFailedToStart => ($"{snapshot.FailedAdapter!.Location} didn't start", "", false),
             _ => ("State unclear", "", false),
         };
         StateIcon.Foreground = ThemeBrush(healthy ? "SystemFillColorSuccessBrush" : "SystemFillColorCautionBrush");
@@ -204,10 +320,11 @@ public sealed partial class MainWindow : Window
         }
         else
         {
+            var failed = adapter is { IsDisabled: false, IsStarted: false };
             subtitle.Text = adapter is null ? "Not connected"
-                : adapter.IsDisabled || adapter.IsStarted ? ShortName(adapter.Name)
-                : $"{ShortName(adapter.Name)} ({adapter.Status})";
-            subtitle.Foreground = ThemeBrush("TextFillColorSecondaryBrush");
+                : failed ? "Didn't start"
+                : ShortName(adapter.Name);
+            subtitle.Foreground = ThemeBrush(failed ? "SystemFillColorCautionBrush" : "TextFillColorSecondaryBrush");
             card.ClearValue(Control.BorderBrushProperty);
             card.BorderThickness = new Thickness(1);
         }
@@ -237,12 +354,25 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        if (snapshot.FailedAdapter is { } failed)
+        {
+            var advice = failed.Role == AdapterRole.External
+                ? "If restarting doesn't help, unplug the dongle and plug it back into the same USB port."
+                : "If restarting doesn't help, restart Windows.";
+            ShowBar(InfoBarSeverity.Warning, $"{failed.Location} didn't start",
+                $"{failed.Location} ({ShortName(failed.Name)}) is switched on, but Windows could not start it, so Bluetooth is off. " +
+                $"This has happened after a cold boot. Restart it to fix it; Windows will ask for permission. {advice}",
+                [], closable: false, restart: failed.Role);
+            return;
+        }
+
         var title = snapshot.Condition switch
         {
             BluetoothCondition.BothDisabled => "Both adapters are disabled",
             BluetoothCondition.BothEnabled => "Both adapters are enabled",
             BluetoothCondition.AdapterMissing => "An adapter is missing",
-            _ => "An adapter is enabled but not running",
+            // Unclear now only means: the adapter has started but the Bluetooth stack is not up yet.
+            _ => "Bluetooth is still starting",
         };
         ShowBar(InfoBarSeverity.Warning, title, snapshot.Describe() + ".", [], closable: false);
     }
@@ -263,7 +393,16 @@ public sealed partial class MainWindow : Window
 
     private async void OnDownstairsClick(object sender, RoutedEventArgs e) => await SwitchToAsync(AdapterRole.External);
 
-    private async Task SwitchToAsync(AdapterRole target)
+    private async void OnRestartClick(object sender, RoutedEventArgs e)
+    {
+        if (_restartRole is { } role)
+            await RunAsync(progress => _orchestrator.RestartAsync(role, progress));
+    }
+
+    private Task SwitchToAsync(AdapterRole target) =>
+        RunAsync(progress => _orchestrator.SwitchAsync(target, progress));
+
+    private async Task RunAsync(Func<IProgress<SwitchProgress>, Task<SwitchResult>> operation)
     {
         if (_busy)
             return;
@@ -272,7 +411,7 @@ public sealed partial class MainWindow : Window
         {
             // Progress arrives on a background thread; marshal it to the UI thread.
             var progress = new DispatcherProgress(DispatcherQueue, ShowProgress);
-            var result = await Task.Run(() => _orchestrator.SwitchAsync(target, progress));
+            var result = await Task.Run(() => operation(progress));
 
             if (result.Snapshot is not null)
                 ShowSnapshot(result.Snapshot);
@@ -358,21 +497,29 @@ public sealed partial class MainWindow : Window
     {
         var severity = result.Kind switch
         {
-            SwitchResultKind.Switched or SwitchResultKind.AlreadyActive => InfoBarSeverity.Success,
+            SwitchResultKind.Switched or SwitchResultKind.AlreadyActive or SwitchResultKind.Restarted => InfoBarSeverity.Success,
             SwitchResultKind.Cancelled => InfoBarSeverity.Informational,
-            SwitchResultKind.StillOnOriginal or SwitchResultKind.Refused or SwitchResultKind.RestartRequired => InfoBarSeverity.Warning,
+            SwitchResultKind.StillOnOriginal or SwitchResultKind.Refused or SwitchResultKind.RestartRequired
+                or SwitchResultKind.BlockedByProgram => InfoBarSeverity.Warning,
             _ => InfoBarSeverity.Error,
         };
         _resultPinned = true;
-        ShowBar(severity, result.Title, result.Detail, result.RecoveryCommands, closable: true);
+        ShowBar(severity, result.Title, result.Detail, result.RecoveryCommands, closable: true,
+            restart: result.Snapshot?.FailedAdapter?.Role);
     }
 
-    private void ShowBar(InfoBarSeverity severity, string title, string message, IReadOnlyList<string> commands, bool closable)
+    private void ShowBar(InfoBarSeverity severity, string title, string message, IReadOnlyList<string> commands, bool closable,
+        AdapterRole? restart = null)
     {
+        _restartRole = restart;
+        RestartButton.Content = restart is { } r ? $"Restart {AdapterCatalog.Location(r)}" : string.Empty;
+        RestartButton.Visibility = restart is null ? Visibility.Collapsed : Visibility.Visible;
         HintPanel.Visibility = Visibility.Collapsed;
         ResultBar.Severity = severity;
         ResultBar.Title = title;
-        ResultBar.Message = message;
+        ResultBar.Message = string.Empty;
+        ResultText.Text = message;
+        ResultText.Visibility = string.IsNullOrEmpty(message) ? Visibility.Collapsed : Visibility.Visible;
         ResultBar.IsClosable = closable;
         _recoveryCommands = string.Join(Environment.NewLine, commands);
         RecoveryText.Text = _recoveryCommands;

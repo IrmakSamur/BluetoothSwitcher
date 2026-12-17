@@ -52,7 +52,18 @@ public interface ISwitchRunner
     /// <param name="cancellationToken">
     /// Honoured only until the script has been started. A running script is never stopped.
     /// </param>
-    Task<ScriptRunResult> RunAsync(AdapterRole target, Action<int>? onStarted, CancellationToken cancellationToken);
+    /// <param name="action">
+    /// <see cref="EngineAction.Switch"/> makes <paramref name="target"/> the active adapter;
+    /// <see cref="EngineAction.Restart"/> restarts <paramref name="target"/> after it failed to start.
+    /// </param>
+    Task<ScriptRunResult> RunAsync(AdapterRole target, Action<int>? onStarted, CancellationToken cancellationToken,
+        EngineAction action = EngineAction.Switch);
+}
+
+public enum EngineAction
+{
+    Switch,
+    Restart,
 }
 
 /// <summary>
@@ -95,15 +106,17 @@ public sealed partial class ElevatedScriptRunner : ISwitchRunner
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BluetoothSwitcher", "logs");
 
     /// <summary>The exact command line passed to powershell.exe. Exposed for tests.</summary>
-    public static string BuildArguments(string scriptPath, AdapterRole target, string logPath)
+    public static string BuildArguments(string scriptPath, AdapterRole target, string logPath, EngineAction action = EngineAction.Switch)
     {
         if (scriptPath.Contains('"') || logPath.Contains('"'))
             throw new ArgumentException("Paths must not contain quotes.");
         return "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden " +
-               $"-File \"{scriptPath}\" -Target {AdapterCatalog.Location(target)} -Execute -LogPath \"{logPath}\"";
+               $"-File \"{scriptPath}\" -Target {AdapterCatalog.Location(target)} -Execute -LogPath \"{logPath}\"" +
+               (action == EngineAction.Restart ? " -Action Restart" : string.Empty);
     }
 
-    public async Task<ScriptRunResult> RunAsync(AdapterRole target, Action<int>? onStarted, CancellationToken cancellationToken)
+    public async Task<ScriptRunResult> RunAsync(AdapterRole target, Action<int>? onStarted, CancellationToken cancellationToken,
+        EngineAction action = EngineAction.Switch)
     {
         if (!File.Exists(_scriptPath))
             return Failed($"Switch script not found: {_scriptPath}");
@@ -122,7 +135,7 @@ public sealed partial class ElevatedScriptRunner : ISwitchRunner
         var startInfo = new ProcessStartInfo
         {
             FileName = PowerShellPath,
-            Arguments = BuildArguments(_scriptPath, target, logPath),
+            Arguments = BuildArguments(_scriptPath, target, logPath, action),
             UseShellExecute = true,   // required for the "runas" verb
             WindowStyle = ProcessWindowStyle.Hidden,
         };

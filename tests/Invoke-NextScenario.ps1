@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
     Runs one mocked scenario against the real logic of poc/Switch-Adapter-Next.ps1
-    (the experimental two-phase stop).
+    (the shipped engine: two-phase stop, retries, restart mode).
 
 .DESCRIPTION
     SAFE: reads and changes no real device and needs no administrator rights. The
@@ -28,15 +28,18 @@ $global:Sim = @{
     StopDelayReads = 2; StartDelayReads = 3; StartDelayFor = @{}
     StopOnRead = @(); GarbageOnRead = @(); FailOnRead = @()
     DisableExit = @{}; EnableExit = @{}; NeedsRestart = @(); NeverStops = @(); NeverStarts = @()
-    VetoStop = @(); PersistFails = @(); PersistSetsRestart = @(); StopNeverCompletes = @()
+    VetoStop = @(); VetoTimes = @{}; PersistFails = @(); PersistSetsRestart = @(); StopNeverCompletes = @()
 }
 $Target = 'Upstairs'
+$Action = 'Switch'
 $expect = @{ Exit = 0; Src = 'Disabled'; Dst = 'Started'; Commands = 3 }   # stop EXT, persist EXT, enable INT
 
 switch ($Scenario) {
     'happy'               { }
     # Windows refuses the stop (Steam). Nothing may be written and no restart flag may appear.
-    'vetoed'              { $Sim.VetoStop = @($SRC);           $expect = @{ Exit = 6; Src = 'Started'; Dst = 'Disabled'; Commands = 1 } }
+    'vetoed'              { $Sim.VetoStop = @($SRC);           $expect = @{ Exit = 6; Src = 'Started'; Dst = 'Disabled'; Commands = 4 } }
+    # Refused twice, then accepted on the third attempt: the switch must complete normally.
+    'vetoed-then-ok'      { $Sim.VetoTimes[$SRC] = 2;        $expect = @{ Exit = 0; Src = 'Disabled'; Dst = 'Started'; Commands = 5 } }
     'restart-pending'     { $Sim.NeedsRestart = @($SRC);       $expect = @{ Exit = 5; Src = 'Started'; Dst = 'Disabled'; Commands = 0 } }
     'stop-never-completes'{ $Sim.StopNeverCompletes = @($SRC); $expect = @{ Exit = 2; Src = 'Started'; Dst = 'Disabled'; Commands = 1 } }
     # Persisting fails both ways: the stopped adapter must be started again.
@@ -45,10 +48,16 @@ switch ($Scenario) {
     'target-never-starts' { $Sim.NeverStarts = @($DST);        $expect = @{ Exit = 2; Src = 'Started'; Dst = 'Disabled'; Commands = 6 } }
     'target-enable-fails' { $Sim.EnableExit[$DST] = 3010;      $expect = @{ Exit = 2; Src = 'Started'; Dst = 'Disabled'; Commands = 4 } }
     # Rollback cannot stop the target (vetoed): the original must NOT be started.
-    'rollback-target-vetoed' { $Sim.NeverStarts = @($DST); $Sim.VetoStop = @($DST); $expect = @{ Exit = 3; Src = 'Disabled'; Dst = 'Problem'; Commands = 4 } }
+    'rollback-target-vetoed' { $Sim.NeverStarts = @($DST); $Sim.VetoStop = @($DST); $expect = @{ Exit = 3; Src = 'Disabled'; Dst = 'Problem'; Commands = 7 } }
     'stop-in-wait'        { $Sim.StopOnRead = @(3);            $expect = @{ Exit = 2; Src = 'Started'; Dst = 'Disabled'; Commands = $null } }
     'already-on-target'   { $Target = 'Downstairs';            $expect = @{ Exit = 0; Src = 'Started'; Dst = 'Disabled'; Commands = 0 } }
     'both-disabled'       { $Sim.Status[$SRC] = 'Disabled'; $Sim.Enum = $false; $expect = @{ Exit = 1; Src = 'Disabled'; Dst = 'Disabled'; Commands = 0 } }
+    # Restart mode: the dongle is enabled but failed to start (2026-12-13, 2026-12-17).
+    'restart-ok'          { $Action = 'Restart'; $Target = 'Downstairs'; $Sim.Status[$SRC] = 'Problem'; $Sim.Enum = $false; $expect = @{ Exit = 0; Src = 'Started'; Dst = 'Disabled'; Commands = 1 } }
+    'restart-fails'       { $Action = 'Restart'; $Target = 'Downstairs'; $Sim.Status[$SRC] = 'Problem'; $Sim.Enum = $false; $Sim.NeverStarts = @($SRC); $expect = @{ Exit = 2; Src = 'Problem'; Dst = 'Disabled'; Commands = 1 } }
+    'restart-other-enabled' { $Action = 'Restart'; $Target = 'Downstairs'; $Sim.Status[$SRC] = 'Problem'; $Sim.Status[$DST] = 'Started'; $expect = @{ Exit = 1; Src = 'Problem'; Dst = 'Started'; Commands = 0 } }
+    'restart-not-needed'  { $Action = 'Restart'; $Target = 'Downstairs';                                                      $expect = @{ Exit = 0; Src = 'Started'; Dst = 'Disabled'; Commands = 0 } }
+    'restart-disabled'    { $Action = 'Restart'; $Target = 'Upstairs';                                                        $expect = @{ Exit = 1; Src = 'Started'; Dst = 'Disabled'; Commands = 0 } }
     default               { throw "Unknown scenario '$Scenario'." }
 }
 
@@ -70,7 +79,8 @@ try {
         # The real cfgmgr32 declarations are not needed: every caller is replaced below.
         if ($st.Extent.Text -like '$script:Cm = *') { continue }
         if ($st -eq $mainTry) {
-            $PollMs = 20
+            $PollMs = 20; $VetoRetryDelayMs = 10
+            function Get-VetoBlockers { param($InstanceId, $Since) @('svchost.exe (pid 4224) services: DeviceAssociationService') }
             function Test-Elevated   { $true }
             function Get-PnputilPath { Join-Path $here 'mock\fake-pnputil.ps1' }
             function Find-Adapter {
@@ -87,6 +97,7 @@ try {
                 param([string]$InstanceId)
                 $s = $global:Sim; $s.Commands += "stop $InstanceId"
                 if ($s.VetoStop -contains $InstanceId) { return [pscustomobject]@{ Code = 0x17; VetoType = 'OutstandingOpen'; VetoName = 'steam.exe' } }
+                if ([int]$s.VetoTimes[$InstanceId] -gt 0) { $s.VetoTimes[$InstanceId] = [int]$s.VetoTimes[$InstanceId] - 1; return [pscustomobject]@{ Code = 0x17; VetoType = 'OutstandingOpen'; VetoName = 'busy' } }
                 $s.Pending = @($s.Pending | Where-Object { $_.Id -ne $InstanceId })
                 if (-not ($s.StopNeverCompletes -contains $InstanceId)) {
                     $wasStarted = ($s.Status[$InstanceId] -eq 'Started')

@@ -44,7 +44,7 @@ if ($SkipLive) { $parserArgs += '-SkipLive' }
 & powershell.exe @parserArgs
 if ($LASTEXITCODE -ne 0) { $failures++ }
 
-'=== 3. mocked switching scenarios ==='
+'=== 3. mocked scenarios, previous engine (poc\Switch-Adapter.ps1) ==='
 $scenarios = 'happy', 'stop-in-step2', 'stop-in-step4', 'stop-twice', 'target-never-starts', 'target-slow-start',
              'target-wont-disable', 'disable-refused', 'source-never-stops', 'rollback-fails', 'unreadable-polls',
              'already-on-target', 'both-disabled', 'both-enabled'
@@ -62,10 +62,11 @@ foreach ($name in $scenarios) {
 }
 "scenarios passed: $passed of $($scenarios.Count)"
 
-'=== 3b. mocked scenarios, experimental two-phase stop (poc\Switch-Adapter-Next.ps1) ==='
-$nextScenarios = 'happy', 'vetoed', 'restart-pending', 'stop-never-completes', 'persist-fails', 'persist-falls-back',
+'=== 3b. mocked scenarios, shipped engine (poc\Switch-Adapter-Next.ps1) ==='
+$nextScenarios = 'happy', 'vetoed', 'vetoed-then-ok', 'restart-pending', 'stop-never-completes', 'persist-fails', 'persist-falls-back',
                  'target-never-starts', 'target-enable-fails', 'rollback-target-vetoed', 'stop-in-wait',
-                 'already-on-target', 'both-disabled'
+                 'already-on-target', 'both-disabled',
+                 'restart-ok', 'restart-fails', 'restart-other-enabled', 'restart-not-needed', 'restart-disabled'
 $nextPassed = 0
 foreach ($name in $nextScenarios) {
     $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'Invoke-NextScenario.ps1') -Scenario $name
@@ -77,7 +78,7 @@ foreach ($name in $nextScenarios) {
         $out | Select-Object -Last 12 | ForEach-Object { "    $_" }
     }
 }
-"experimental scenarios passed: $nextPassed of $($nextScenarios.Count)"
+"engine scenarios passed: $nextPassed of $($nextScenarios.Count)"
 
 '=== 4. core library (C#) ==='
 $dotnet = Get-Command dotnet -ErrorAction SilentlyContinue

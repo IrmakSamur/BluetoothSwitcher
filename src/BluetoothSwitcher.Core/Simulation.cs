@@ -28,14 +28,35 @@ public enum SimulationMode
     /// keeps running, no restart flag, exit code 6.
     /// </summary>
     BlockedCleanly,
+
+    /// <summary>
+    /// Like <see cref="BlockedCleanly"/>, but the blocker is the Windows Device Association
+    /// Service and the engine has already retried, as on 2026-11-16 21:47.
+    /// </summary>
+    BlockedByWindows,
+
+    /// <summary>
+    /// Steam is holding a controller on the active adapter. The pre-check finds it and the
+    /// engine is never started.
+    /// </summary>
+    SteamHoldsController,
+
+    /// <summary>
+    /// After a cold boot the dongle is switched on but did not start (Windows problem code 10),
+    /// as on 2026-12-13 and 2026-12-17. A restart brings it up unless <c>RestartFixes</c> is false.
+    /// </summary>
+    FailedToStart,
 }
 
 /// <summary>
 /// In-memory stand-in for both adapters and the switch engine. Used by "--demo" and by
 /// the tests. Touches no real device.
 /// </summary>
-public sealed class SimulatedHardware : IDeviceStateReader, ISwitchRunner
+public sealed class SimulatedHardware : IDeviceStateReader, ISwitchRunner, IBlockerProbe
 {
+    public Task<IReadOnlyList<string>> FindKnownBlockersAsync(BluetoothSnapshot snapshot, CancellationToken cancellationToken = default) =>
+        Task.FromResult<IReadOnlyList<string>>(Mode == SimulationMode.SteamHoldsController ? ["Steam"] : []);
+
     private const string InternalId = @"USB\VID_0489&PID_E139&MI_00\SIM&INTERNAL";
     private const string ExternalId = @"USB\VID_33FA&PID_0012\SIM&EXTERNAL";
 
@@ -48,7 +69,22 @@ public sealed class SimulatedHardware : IDeviceStateReader, ISwitchRunner
     /// <summary>Flags one adapter as needing a system restart, or clears the flag.</summary>
     public void SetRestartPending(AdapterRole? role) { lock (_gate) { _needsRestart = role; } }
 
-    public SimulationMode Mode { get; set; } = SimulationMode.Normal;
+    private SimulationMode _mode = SimulationMode.Normal;
+
+    public SimulationMode Mode
+    {
+        get => _mode;
+        set
+        {
+            _mode = value;
+            // Starting state of a cold boot where the dongle failed to start (2026-12-13/17).
+            if (value == SimulationMode.FailedToStart)
+                Set("Disabled", "Problem", enumerator: false);
+        }
+    }
+
+    /// <summary>In <see cref="SimulationMode.FailedToStart"/>: whether a restart brings the adapter up.</summary>
+    public bool RestartFixes { get; set; } = true;
 
     /// <summary>Scales every simulated wait. Tests use 0.</summary>
     public double Speed { get; set; } = 1.0;
@@ -86,7 +122,8 @@ public sealed class SimulatedHardware : IDeviceStateReader, ISwitchRunner
         }
     }
 
-    public async Task<ScriptRunResult> RunAsync(AdapterRole target, Action<int>? onStarted, CancellationToken cancellationToken)
+    public async Task<ScriptRunResult> RunAsync(AdapterRole target, Action<int>? onStarted, CancellationToken cancellationToken,
+        EngineAction action = EngineAction.Switch)
     {
         cancellationToken.ThrowIfCancellationRequested();
         RunCount++;
@@ -117,8 +154,25 @@ public sealed class SimulatedHardware : IDeviceStateReader, ISwitchRunner
             return new(ScriptRunStatus.Declined, null, null, null, [], null);
 
         onStarted?.Invoke(0);
+
+        if (action == EngineAction.Restart)
+        {
+            Log("INFO", $"Plan: restart {AdapterCatalog.Location(target)}.");
+            await Wait(1800);
+            if (RestartFixes)
+            {
+                SetStatus(target, "Started");
+                await Wait(300);
+                SetEnumerator(true);
+                Log("INFO", "SUCCESS: running again.");
+                return Exit(0);
+            }
+            Log("ERROR", "still did not start.");
+            return Exit(2);
+        }
+
         var source = AdapterCatalog.Other(target);
-        Log("INFO", $"BluetoothSwitcher switch PoC. Mode: SIMULATION. Requested target: {AdapterCatalog.Location(target)}.");
+        Log("INFO", $"BluetoothSwitcher engine (simulated). Requested target: {AdapterCatalog.Location(target)}.");
         await Wait(1600); // adapter detection
 
         if (Mode == SimulationMode.LieAboutSuccess)
@@ -130,9 +184,20 @@ public sealed class SimulatedHardware : IDeviceStateReader, ISwitchRunner
         Log("INFO", "Step 1/4: disable the active adapter.");
         await Wait(300);
 
-        if (Mode == SimulationMode.BlockedCleanly)
+        if (Mode is SimulationMode.BlockedCleanly or SimulationMode.BlockedByWindows)
         {
-            Log("ERROR", "Windows refused to stop the adapter: it is in use by 'steam.exe' (veto type OutstandingOpen). Nothing was written.");
+            // Same lines as poc/Switch-Adapter-Next.ps1 writes: one attempt plus 3 retries.
+            var blocker = Mode == SimulationMode.BlockedCleanly
+                ? "steam.exe (pid 1234)"
+                : "svchost.exe (pid 4224) services: DeviceAssociationService";
+            for (var attempt = 1; attempt <= 4; attempt++)
+            {
+                Log("INFO", "  stop request returned 0x17");
+                Log("WARN", $"  BLOCKER: {blocker}");
+                if (attempt < 4)
+                    await Wait(1000);
+            }
+            Log("ERROR", "Windows refused to stop the adapter 4 times. Nothing was written.");
             Log("WARN", "Blocked. No restart is needed.");
             return Exit(6);
         }

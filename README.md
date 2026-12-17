@@ -17,6 +17,27 @@ one adapter and enabling the other, then verifying the result.
 script (2026-11-10) and through the installed app, including after a reboot (2026-11-11,
 tested by the owner).
 
+### 1.1.1-beta.2 (in validation, not released)
+
+1.1.0 makes a blocked switch harmless, but switches can still be blocked. Two blockers have
+been seen on real hardware:
+
+- **Steam**, after a controller has connected while it runs. It keeps the controller open
+  until Steam exits. The app now checks for this before switching and says "Exit Steam
+  first", without asking for administrator approval.
+- **The Windows Device Association Service** (pairing). It refused once on 2026-11-16 and let
+  go by itself two minutes later. The switch script now retries a refused stop up to three
+  times, one second apart, and logs which program refused.
+
+Block messages are now in plain words, and long messages are no longer cut off.
+
+After a cold boot the dongle has twice been switched on but failed to start (Windows problem code
+10), leaving Bluetooth off. The app now says "Downstairs didn't start" and offers a **Restart
+Downstairs** button (one UAC prompt). If that does not help: unplug the dongle and plug it back in.
+
+A **Setup** section shows each active screen (resolution, refresh rate, HDR on or off, bit depth),
+the sound output, Game Mode, Auto HDR, and whether the controller is connected. It only reads Windows' display configuration and is refreshed every 3 seconds; the refresh
+rate is the screen's, not a game's frame rate.
 ### 1.1.0
 
 Fixes switching when a game controller is in use. In 1.0.0, once a DualSense had connected,

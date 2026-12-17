@@ -93,6 +93,9 @@ public sealed record AppOptions(bool Demo, SimulationMode DemoMode, AdapterRole?
                     "lie" => SimulationMode.LieAboutSuccess,
                     "veto" => SimulationMode.VetoedNeedsRestart,
                     "blocked" => SimulationMode.BlockedCleanly,
+                    "busy" => SimulationMode.BlockedByWindows,
+                    "steam" => SimulationMode.SteamHoldsController,
+                    "nostart" => SimulationMode.FailedToStart,
                     _ => SimulationMode.Normal,
                 };
             }
